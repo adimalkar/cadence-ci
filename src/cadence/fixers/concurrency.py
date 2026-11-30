@@ -50,6 +50,7 @@ from ruamel.yaml.error import YAMLError
 
 from cadence.detectors.base import FindingDraft
 from cadence.fixers.base import Diff, FixResult
+from cadence.suppress import parse_inline
 from cadence.workflow import Workflow, parse_workflow
 
 FIXER_ID = "concurrency.add"
@@ -86,16 +87,34 @@ class ConcurrencyFixer:
             return FixResult(None, f"applies to {APPLIES_TO}, not {finding.kind}")
         if finding.dedupe_key != f"{APPLIES_TO}:{workflow.path}":
             return FixResult(None, "finding does not refer to this workflow")
-        if workflow.parse_error:
-            return FixResult(None, f"workflow does not parse: {workflow.parse_error[:80]}")
-        if workflow.concurrency is not None or _has_top_level_key(content, "concurrency"):
+        fresh = parse_workflow(workflow.path, content)
+        if fresh.parse_error:
+            return FixResult(None, f"workflow does not parse: {fresh.parse_error[:80]}")
+        workflow = fresh  # all decisions use the verified bytes, not a caller's stale parse
+
+        suppression = next(
+            (
+                r
+                for r in parse_inline(workflow.path, content)
+                if r.matches(finding.kind, finding.dedupe_key)
+            ),
+            None,
+        )
+        if suppression:
+            return FixResult(None, f"suppressed by repository policy: {suppression.reason}")
+
+        top = _top_level(content)
+        has_concurrency = (
+            "concurrency" in top if top else _has_top_level_key(content, "concurrency")
+        )
+        if workflow.concurrency is not None or has_concurrency:
             return FixResult(
                 None,
                 "workflow already declares concurrency; changing it would override a "
                 "choice someone made, so this is proposed by hand rather than automated",
             )
 
-        declined = _deploy_reason(workflow, content)
+        declined = _deploy_reason(workflow, top)
         if declined:
             return FixResult(None, declined)
 
@@ -139,7 +158,7 @@ class ConcurrencyFixer:
 # ── declining ──────────────────────────────────────────────────────────────────────────
 
 
-def _deploy_reason(workflow: Workflow, content: str) -> str | None:
+def _deploy_reason(workflow: Workflow, top: dict[str, Any]) -> str | None:
     """A reason this workflow must not be auto-fixed, or None."""
     triggers = _trigger_names(workflow.on)
     if "workflow_call" in triggers:
@@ -147,8 +166,15 @@ def _deploy_reason(workflow: Workflow, content: str) -> str | None:
             "reusable workflow (on: workflow_call): github.workflow names the caller, so "
             "two calls in one run would share a group and cancel each other"
         )
+    if "workflow_run" in triggers:
+        return (
+            "triggered by workflow_run: github.ref is the default branch, so cancelling "
+            "would drop downstream runs across PRs"
+        )
     if "release" in triggers:
         return "triggered by release events; cancelling could interrupt a publish"
+    if triggers & {"deployment", "deployment_status", "page_build"}:
+        return "triggered by deployment events; cancelling could interrupt a publish"
     if _pushes_tags(workflow.on):
         return "triggered by tag pushes; cancelling could interrupt a release"
 
@@ -160,13 +186,26 @@ def _deploy_reason(workflow: Workflow, content: str) -> str | None:
             )
 
     for key, job in workflow.jobs.items():
+        if "concurrency" in job.raw:
+            return (
+                f"job {key!r} already declares concurrency; changing it would override a "
+                "choice someone made"
+            )
         if job.raw.get("environment"):
             return f"job {key!r} targets an environment; cancelling could interrupt a deploy"
+        if any(
+            _DEPLOYISH.search(str(text))
+            for text in (key, job.name or "", job.uses or "")
+        ):
+            return (
+                f"job {key!r} looks deploy-shaped; cancelling a deploy "
+                "mid-flight is the costly failure"
+            )
         perms = _write_permissions(job.raw.get("permissions"))
         if perms:
             return f"job {key!r} has write permissions ({', '.join(sorted(perms))}); it may publish"
 
-    perms = _write_permissions(_top_level(content).get("permissions"))
+    perms = _write_permissions(top.get("permissions"))
     if perms:
         return f"workflow has write permissions ({', '.join(sorted(perms))}); it may publish"
     return None

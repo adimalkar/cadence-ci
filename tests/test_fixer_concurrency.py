@@ -173,6 +173,86 @@ class TestItDeclinesWhenItShould:
         assert not out.ok
         assert "workflow_call" in out.declined
 
+    def test_workflow_run_triggers_are_declined(self):
+        """For workflow_run, github.ref is the default branch, not the triggering PR."""
+        triggers = "on:\n  push:\n    branches: [main]\n  pull_request:"
+        wf_run = CI.replace(
+            triggers, "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]"
+        )
+        out = fix(wf_run)
+        assert not out.ok
+        assert "workflow_run" in out.declined
+
+    def test_deployment_triggers_are_declined(self):
+        triggers = "on:\n  push:\n    branches: [main]\n  pull_request:"
+        for event in ("deployment", "deployment_status", "page_build"):
+            out = fix(CI.replace(triggers, f"on:\n  {event}:"))
+            assert not out.ok
+            assert "deployment" in out.declined
+
+    def test_a_deploy_job_key_is_declined(self):
+        out = fix(CI.replace("  test:", "  deploy:"))
+        assert not out.ok
+        assert "deploy-shaped" in out.declined
+
+    def test_a_deploy_job_name_is_declined(self):
+        out = fix(CI.replace("  test:\n", "  test:\n    name: Publish package\n"))
+        assert not out.ok
+        assert "deploy-shaped" in out.declined
+
+    def test_a_deploy_reusable_job_uses_is_declined(self):
+        reusable_job = (
+            "name: CI\n"
+            "on: [push, pull_request]\n"
+            "jobs:\n"
+            "  ship_it:\n"
+            "    uses: ./.github/workflows/deploy.yml\n"
+        )
+        out = fix(reusable_job)
+        assert not out.ok
+        assert "deploy-shaped" in out.declined
+
+    def test_job_level_concurrency_is_respected(self):
+        job_conc = CI.replace("    runs-on:", "    concurrency: single-deploy\n    runs-on:")
+        out = fix(job_conc)
+        assert not out.ok
+        assert "already declares concurrency" in out.declined
+
+    def test_quoted_empty_top_level_concurrency_is_respected(self):
+        existing = CI.replace("jobs:", '"concurrency":\n\njobs:')
+        out = fix(existing)
+        assert not out.ok
+        assert "already declares concurrency" in out.declined
+
+    def test_concurrency_text_inside_run_script_does_not_block(self):
+        script = CI.replace(
+            "      - run: pytest",
+            '      - run: "echo hello\nconcurrency: not-top-level"',
+        )
+        out = fix(script)
+        assert out.ok, out.declined
+
+    def test_inline_suppression_is_honoured(self):
+        suppressed = "# cadence:ignore no_run_cancellation — must finish all builds\n" + CI
+        out = fix(suppressed)
+        assert not out.ok
+        assert "suppressed" in out.declined
+
+    def test_unrelated_inline_suppression_does_not_block(self):
+        other = "# cadence:ignore long_tail_step — test suite is slow on purpose\n" + CI
+        out = fix(other)
+        assert out.ok, out.declined
+
+    def test_stale_workflow_parse_cannot_bypass_deploy_guard(self):
+        stale = parse_workflow(PATH, CI)
+        deploy_content = CI.replace(
+            "    runs-on: ubuntu-latest",
+            "    runs-on: ubuntu-latest\n    environment: production",
+        )
+        out = ConcurrencyFixer().preview(stale, deploy_content, _finding(PATH))
+        assert not out.ok
+        assert "environment" in out.declined
+
 
 class TestItDeclinesRatherThanGuesses:
     def test_a_mismatched_finding_is_refused(self):
