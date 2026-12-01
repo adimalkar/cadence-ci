@@ -281,15 +281,23 @@ def index_step_rows(
 
 def _observations(run_rows, jobs_by_run, workflows: list[Workflow]) -> list[RunObservation]:
     """Map observed jobs onto config job keys, collapsing matrix legs."""
+    by_path = {wf.path: wf for wf in workflows if not wf.parse_error}
     out: list[RunObservation] = []
     for row in run_rows:
         job_rows = jobs_by_run.get(row["id"], [])
         if not job_rows:
             continue
 
+        workflow_path = row.get("workflow_path")
         spans: list[tuple[str, float | None, float | None, float | None]] = []
         for jr in job_rows:
-            key = _config_key_for(jr["name"], jr["name_base"], workflows)
+            key = _config_key_for(
+                jr["name"],
+                jr["name_base"],
+                workflows,
+                workflow_path=workflow_path,
+                by_path=by_path,
+            )
             if key is None:
                 continue
             spans.append(
@@ -320,9 +328,18 @@ def _observations(run_rows, jobs_by_run, workflows: list[Workflow]) -> list[RunO
 
 
 def _config_key_for(
-    name: str | None, name_base: str | None, workflows: list[Workflow]
+    name: str | None,
+    name_base: str | None,
+    workflows: list[Workflow],
+    *,
+    workflow_path: str | None = None,
+    by_path: dict[str, Workflow] | None = None,
 ) -> str | None:
     """Resolve an observed job to a config job key, verbatim name first.
+
+    When `workflow_path` is known, resolution stays inside that workflow (matching
+    `index_step_rows`), so a dynamic-name job or shared display name in another workflow
+    cannot hijack this run's timings or collapse its DAG.
 
     Ruff-style names like `cargo test (linux)` are hand-written but indistinguishable
     from a matrix suffix once stripped, so matching on `name_base` alone maps almost
@@ -331,7 +348,22 @@ def _config_key_for(
     """
     if not name and not name_base:
         return None
+    if workflow_path is not None:
+        wf = (
+            by_path.get(workflow_path)
+            if by_path is not None
+            else next(
+                (w for w in workflows if w.path == workflow_path and not w.parse_error),
+                None,
+            )
+        )
+        if wf is None:
+            return None
+        job = wf.job_for_runtime_name(name, name_base)
+        return job.key if job is not None else None
     for wf in workflows:
+        if wf.parse_error:
+            continue
         job = wf.job_for_runtime_name(name, name_base)
         if job is not None:
             return job.key
