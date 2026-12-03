@@ -139,6 +139,10 @@ def build_context(
                 WHERE j.run_id = ANY(%s)
                   AND s.started_at IS NOT NULL AND s.completed_at IS NOT NULL
                   AND s.conclusion = 'success'
+                  -- Latest attempt only, matching the other job queries here: a re-run
+                  -- must not count earlier attempts' steps as extra runs or skew step
+                  -- duration statistics.
+                  AND j.attempt = r.run_attempt
                 """,
                 (run_ids,),
             )
