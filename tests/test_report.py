@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from cadence.cost import RateCard
+from cadence.cost import CostContext, RateCard
 from cadence.detectors.base import EvidenceDraft, FindingDraft
-from cadence.report import ReportModel, render_html, report_json
+from cadence.detectors.context import AuditContext
+from cadence.report import ReportModel, build_model, render_html, report_json
 from cadence.simulate import Savings, SavingsBasis
 
 RC = RateCard(version=2026, rates={"ubuntu-latest": 0.006},
@@ -190,3 +191,103 @@ class TestJobWaterfall:
         }
         html = render_html(self._model(job_timings=many, critical_path=[]))
         assert "6 shorter jobs not shown" in html
+
+
+class TestTimingSeriesChips:
+    """Every detector's timing_series evidence should render its real count, never `0 timings`."""
+
+    @staticmethod
+    def _finding_with_timing_series(*payloads: dict) -> FindingDraft:
+        return FindingDraft(
+            kind="job_billing_rounding",
+            module="waste",
+            severity=2,
+            confidence=0.95,
+            dedupe_key="job_billing_rounding:1",
+            title="rounding",
+            detector_version="v1",
+            evidence=[EvidenceDraft(kind="timing_series", payload=p) for p in payloads],
+        )
+
+    def test_durations_list_renders_count(self):
+        d = self._finding_with_timing_series({"durations": [12.0, 14.0, 13.0]})
+        html = render_html(_model(findings=[d]))
+        assert "3 timings" in html
+
+    def test_observations_count_wins_when_durations_are_truncated(self):
+        d = self._finding_with_timing_series(
+            {"observations": 240, "durations": [10.0] * 100}
+        )
+        html = render_html(_model(findings=[d]))
+        assert "240 timings" in html
+        assert "100 timings" not in html
+
+    def test_billing_rounding_payloads_render_jobs_and_offenders(self):
+        d = self._finding_with_timing_series(
+            {"jobs_observed": 120, "wasted_fraction": 0.4},
+            {"worst_offenders": [{"job": "lint"}, {"job": "fmt"}]},
+        )
+        html = render_html(_model(findings=[d]))
+        assert "120 jobs observed" in html
+        assert "2 short jobs" in html
+        assert "0 timings" not in html
+
+    def test_single_offender_uses_singular_label(self):
+        d = self._finding_with_timing_series({"worst_offenders": [{"job": "lint"}]})
+        html = render_html(_model(findings=[d]))
+        assert "1 short job<" in html
+
+    def test_first_failing_step_payload_renders_failed_jobs(self):
+        d = self._finding_with_timing_series({"failed_jobs": 42, "top_step": "Run pytest"})
+        html = render_html(_model(findings=[d]))
+        assert "42 failed jobs" in html
+        assert "0 timings" not in html
+
+    def test_unrecognised_timing_series_payload_uses_generic_chip(self):
+        d = self._finding_with_timing_series({"custom_metric": 7})
+        html = render_html(_model(findings=[d]))
+        assert "timing series" in html
+        assert "0 timings" not in html
+
+
+class TestBuildModelHeadline:
+    def _ctx(self, *, is_private: bool = True, runs_per_month: float = 1000.0) -> AuditContext:
+        return AuditContext(
+            repo_id=1,
+            owner="acme",
+            name="widget",
+            is_private=is_private,
+            workflows=[],
+            runs=[],
+            step_series={},
+            cost=CostContext(
+                is_private=is_private,
+                runs_per_month=runs_per_month,
+                rate_card=RC,
+                dominant_labels=["ubuntu-latest"],
+            ),
+            window_days=90,
+        )
+
+    def test_headline_scales_dollars_by_parallel_jobs_not_wall_hours(self):
+        # 60s/run * 1000 runs/month = 16.7 wall-clock hrs/month.
+        # On 6 concurrent jobs at $0.006/min: 6 * 1000 * 0.006 = $36/month (not $6/month).
+        d = _draft("no_run_cancellation", SavingsBasis.REPLAY, secs=60.0)
+        d.parallel_jobs = 6.0
+        m = build_model(self._ctx(is_private=True), {"wall_seconds": 600.0}, [d])
+        assert m.replay_total == 60.0
+        assert m.headline == "16.7 hrs/month · $36/month"
+
+    def test_headline_weights_parallel_jobs_across_mixed_replay_findings(self):
+        # Finding 1: 60s * 4 jobs = 240 job-s; Finding 2: 60s * 1 job = 60 job-s.
+        # Total wall-clock: 120s/run -> 33.3 hrs/month; billable: 300 job-s/run -> $30/month.
+        # Projection finding must be ignored in both totals.
+        d1 = _draft("no_run_cancellation", SavingsBasis.REPLAY, secs=60.0)
+        d1.parallel_jobs = 4.0
+        d2 = _draft("false_needs_edge", SavingsBasis.REPLAY, secs=60.0)
+        d2.parallel_jobs = 1.0
+        proj = _draft("no_dependency_cache", SavingsBasis.PROJECTION_CORPUS, secs=300.0)
+        proj.parallel_jobs = 10.0
+        m = build_model(self._ctx(is_private=False), {"wall_seconds": 600.0}, [d1, d2, proj])
+        assert m.replay_total == 120.0
+        assert m.headline == "33.3 hrs/month (would be $30/month on a private repo)"
