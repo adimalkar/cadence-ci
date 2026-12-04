@@ -19,6 +19,7 @@ from __future__ import annotations
 import html
 import json
 from dataclasses import dataclass, field
+from typing import Any
 
 from cadence.cost import render_saving
 from cadence.detectors.base import FindingDraft
@@ -73,9 +74,13 @@ class ReportModel:
 def build_model(
     ctx: AuditContext, summary: dict | None, drafts: list[FindingDraft]
 ) -> ReportModel:
-    replay_total = sum(
-        d.savings.seconds_per_run for d in drafts if d.savings and d.savings.basis.is_replay
-    )
+    replay_total = 0.0
+    billable_replay = 0.0
+    for d in drafts:
+        if d.savings and d.savings.basis.is_replay:
+            replay_total += d.savings.seconds_per_run
+            billable_replay += d.savings.seconds_per_run * d.parallel_jobs
+    parallel_jobs = (billable_replay / replay_total) if replay_total > 0 else 1.0
     summary = summary or {}
     return ReportModel(
         repo=ctx.full_name,
@@ -89,7 +94,11 @@ def build_model(
         queue_bound=summary.get("queue_bound", False),
         findings=drafts,
         replay_total=replay_total,
-        headline=render_saving(ctx.cost, replay_total) if replay_total > 0 else "",
+        headline=(
+            render_saving(ctx.cost, replay_total, parallel_jobs=parallel_jobs)
+            if replay_total > 0
+            else ""
+        ),
         job_timings=summary.get("job_timings", {}),
         critical_path=summary.get("critical_path", []),
     )
@@ -296,6 +305,29 @@ def _waterfall(m: ReportModel) -> str:
     )
 
 
+def _timing_series_chip(payload: dict[str, Any] | None) -> str:
+    """Summarise a `timing_series` evidence payload without assuming `durations`."""
+    if not payload:
+        return "timing series"
+    obs = payload.get("observations")
+    if isinstance(obs, int) and not isinstance(obs, bool):
+        return f"{obs} timings"
+    durations = payload.get("durations")
+    if isinstance(durations, list):
+        return f"{len(durations)} timings"
+    jobs_observed = payload.get("jobs_observed")
+    if isinstance(jobs_observed, int) and not isinstance(jobs_observed, bool):
+        return f"{jobs_observed} jobs observed"
+    offenders = payload.get("worst_offenders")
+    if isinstance(offenders, list):
+        n = len(offenders)
+        return f"{n} short job{'s' if n != 1 else ''}"
+    failed_jobs = payload.get("failed_jobs")
+    if isinstance(failed_jobs, int) and not isinstance(failed_jobs, bool):
+        return f"{failed_jobs} failed jobs"
+    return "timing series"
+
+
 def _finding_row(d: FindingDraft) -> str:
     s = d.savings
     if s is None:
@@ -336,8 +368,9 @@ def _finding_row(d: FindingDraft) -> str:
         elif ev.kind == "run_history" and ev.run_ids:
             chips.append(f'<span class="ev__i mono">{len(ev.run_ids)} runs cited</span>')
         elif ev.kind == "timing_series":
-            n = len((ev.payload or {}).get("durations", []))
-            chips.append(f'<span class="ev__i mono">{n} timings</span>')
+            chips.append(
+                f'<span class="ev__i mono">{_e(_timing_series_chip(ev.payload))}</span>'
+            )
         elif ev.kind == "counterfactual":
             chips.append('<span class="ev__i mono">counterfactual</span>')
 
