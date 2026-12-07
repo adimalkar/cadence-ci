@@ -53,13 +53,13 @@ class FalseNeedsEdgeDetector:
         out: list[FindingDraft] = []
         edges = ctx.edges_for(wf)
 
-        per_run = [
-            (edges, r.timings)
-            for r in ctx.runs
-            if r.timings and len(r.timings) >= 2
-        ]
-        if len(per_run) < MIN_RUNS:
+        # Scope to this workflow's own runs: another workflow's timings must neither
+        # fabricate savings on an under-sampled workflow nor dilute this workflow's
+        # median to zero (nor be cited in run_history evidence).
+        wf_runs = [r for r in ctx.runs_for_workflow(wf.path) if len(r.timings) >= 2]
+        if len(wf_runs) < MIN_RUNS:
             return out
+        per_run = [(edges, r.timings) for r in wf_runs]
 
         for job_key, job in wf.jobs.items():
             for dep_key in job.needs:
@@ -107,7 +107,7 @@ class FalseNeedsEdgeDetector:
                             ),
                             EvidenceDraft(
                                 kind="run_history",
-                                run_ids=[r.run_id for r in ctx.runs][:50],
+                                run_ids=[r.run_id for r in wf_runs][:50],
                                 payload={"detail": savings.detail},
                             ),
                             EvidenceDraft(

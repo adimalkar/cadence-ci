@@ -219,7 +219,7 @@ class AuditContext:
         return self.step_series_resolved.get((workflow_path, job_key, name))
 
     def runs_for_workflow(self, path: str) -> list[RunObservation]:
-        return [r for r in self.runs if r.timings]
+        return [r for r in self.runs if r.workflow_path == path and r.timings]
 
     def edges_for(self, wf: Workflow) -> dict[str, list[str]]:
         """`needs:` graph for a workflow, with dangling edges dropped.
