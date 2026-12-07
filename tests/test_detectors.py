@@ -163,9 +163,12 @@ jobs:
 """
 
 
-def _edge_runs(n=30):
+def _edge_runs(n=30, *, workflow_path: str = "ci.yml", start_id: int = 0):
     edges_timings = {"lint": NodeTiming("lint", 0, 30), "build": NodeTiming("build", 0, 200)}
-    return [run_obs(i, "main", 0, 230, dict(edges_timings)) for i in range(n)]
+    return [
+        run_obs(start_id + i, "main", 0, 230, dict(edges_timings), workflow_path=workflow_path)
+        for i in range(n)
+    ]
 
 
 class TestFalseNeedsEdge:
@@ -180,6 +183,98 @@ class TestFalseNeedsEdge:
         """Below the threshold the replay median is noise from a handful of runs."""
         ctx = make_ctx(INDEPENDENT, runs=_edge_runs(5))
         assert FalseNeedsEdgeDetector().run(ctx) == []
+
+    def test_runs_for_workflow_filters_by_workflow_path_and_timings(self):
+        ci_run = run_obs(1, "main", 0, 100, {"build": NodeTiming("build", 0, 100)}, "ci.yml")
+        other_run = run_obs(
+            2, "main", 0, 100, {"build": NodeTiming("build", 0, 100)}, "release.yml"
+        )
+        empty_timings = RunObservation(
+            run_id=3,
+            head_branch="main",
+            started_epoch=0.0,
+            exec_started_epoch=0.0,
+            completed_epoch=10.0,
+            conclusion="success",
+            workflow_path="ci.yml",
+            timings={},
+        )
+        ctx = make_ctx(INDEPENDENT, runs=[ci_run, other_run, empty_timings])
+        assert [r.run_id for r in ctx.runs_for_workflow("ci.yml")] == [1]
+        assert [r.run_id for r in ctx.runs_for_workflow("release.yml")] == [2]
+        assert ctx.runs_for_workflow("missing.yml") == []
+
+    def test_does_not_borrow_runs_from_other_workflows(self):
+        """An under-sampled workflow must not fire by borrowing runs from another workflow
+        that happens to share the same job keys."""
+        independent_ci = """\
+name: CI
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ruff check .
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo build
+"""
+        ctx = AuditContext(
+            repo_id=1, owner="acme", name="widget", is_private=False,
+            workflows=[
+                parse_workflow("ci.yml", independent_ci),
+                parse_workflow("release.yml", INDEPENDENT),
+            ],
+            runs=_edge_runs(30, workflow_path="ci.yml", start_id=0)
+            + _edge_runs(3, workflow_path="release.yml", start_id=100),
+            step_series={},
+            cost=CostContext(is_private=False, runs_per_month=200.0, rate_card=RATE_CARD),
+            window_days=90,
+        )
+        assert FalseNeedsEdgeDetector().run(ctx) == []
+
+    def test_unrelated_workflow_runs_do_not_dilute_savings_or_pollute_evidence(self):
+        """Runs from other workflows must neither drag the median delta to zero nor appear
+        in the finding's run_history evidence."""
+        other_wf = """\
+name: Docs
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo check
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+"""
+        other_timings = {"check": NodeTiming("check", 0, 10), "deploy": NodeTiming("deploy", 0, 20)}
+        other_runs = [
+            run_obs(1000 + i, "main", 0, 30, dict(other_timings), workflow_path="docs.yml")
+            for i in range(60)
+        ]
+        ci_runs = _edge_runs(25, workflow_path="ci.yml", start_id=2000)
+        ctx = AuditContext(
+            repo_id=1, owner="acme", name="widget", is_private=False,
+            workflows=[
+                parse_workflow("ci.yml", INDEPENDENT),
+                parse_workflow("docs.yml", other_wf),
+            ],
+            runs=other_runs + ci_runs,
+            step_series={},
+            cost=CostContext(is_private=False, runs_per_month=200.0, rate_card=RATE_CARD),
+            window_days=90,
+        )
+        drafts = FalseNeedsEdgeDetector().run(ctx)
+        assert len(drafts) == 1
+        d = drafts[0]
+        assert d.savings is not None
+        assert d.savings.n_runs == 25
+        assert d.savings.seconds_per_run == 30.0
+        history = next(e for e in d.evidence if e.kind == "run_history")
+        assert history.run_ids == [2000 + i for i in range(25)]
 
 
 class TestIndependenceVerdict:
