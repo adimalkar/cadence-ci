@@ -209,6 +209,23 @@ def _line_of(node: Any, key: Any, default: int = 1) -> int:
     return int(line) + 1 if line is not None else default
 
 
+def _as_str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _as_scalar_str(value: Any) -> str | None:
+    """Coerce YAML scalar values (`3.12`, `1`, `true`) to str; reject containers."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return None
+
+
 def _as_list(value: Any) -> list[str]:
     if value is None:
         return []
@@ -227,14 +244,19 @@ def parse_steps(raw_steps: Any) -> list[Step]:
     for i, raw in enumerate(raw_steps):
         if not isinstance(raw, dict):
             continue
+        raw_with = raw.get("with")
         steps.append(
             Step(
                 index=i,
                 line=_line_of(raw_steps, i),
-                uses=raw.get("uses"),
-                run=raw.get("run"),
-                name=raw.get("name"),
-                with_=dict(raw.get("with") or {}),
+                uses=_as_str(raw.get("uses")),
+                run=_as_scalar_str(raw.get("run")),
+                name=_as_scalar_str(raw.get("name")),
+                with_=(
+                    {str(k): v for k, v in raw_with.items()}
+                    if isinstance(raw_with, dict)
+                    else {}
+                ),
             )
         )
     return steps
@@ -277,6 +299,8 @@ def parse_workflow(path: str, content: str) -> Workflow:
         if key in doc:
             on_value = doc[key]
             break
+    if not isinstance(on_value, (dict, list, str)):
+        on_value = None
 
     concurrency = doc.get("concurrency")
     if isinstance(concurrency, str):
@@ -295,19 +319,19 @@ def parse_workflow(path: str, content: str) -> Workflow:
             jobs[str(key)] = Job(
                 key=str(key),
                 line=_line_of(raw_jobs, key),
-                name=raw.get("name"),
+                name=_as_scalar_str(raw.get("name")),
                 needs=_as_list(raw.get("needs")),
                 runs_on=_as_list(raw.get("runs-on")),
                 steps=parse_steps(raw.get("steps")),
                 matrix=_parse_matrix(raw.get("strategy")),
-                services=list(services.keys()) if isinstance(services, dict) else [],
+                services=[str(k) for k in services] if isinstance(services, dict) else [],
                 raw=dict(raw),
-                uses=raw.get("uses"),
+                uses=_as_str(raw.get("uses")),
             )
 
     return Workflow(
         path=path,
-        name=doc.get("name"),
+        name=_as_scalar_str(doc.get("name")),
         jobs=jobs,
         concurrency=concurrency,
         on=on_value,
