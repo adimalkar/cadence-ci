@@ -268,3 +268,90 @@ class TestDynamicJobNames:
     def test_exact_match_still_wins_over_the_dynamic_fallback(self):
         wf = parse_workflow("ci.yml", DYNAMIC_NAME + "  lint:\n    steps: []\n")
         assert wf.job_for_runtime_name("lint", "lint").key == "lint"
+
+
+class TestScalarAndMalformedFieldCoercion:
+    """YAML parses unquoted numbers/booleans as non-str scalars, and malformed files
+    can pass non-mapping `with:` blocks; neither may crash parsing or detectors."""
+
+    def test_scalar_job_and_step_names_coerce_to_strings(self):
+        yml = (
+            "name: 2026\n"
+            "on: push\n"
+            "jobs:\n"
+            "  py:\n"
+            "    name: 3.12\n"
+            "    steps:\n"
+            "      - name: 1\n"
+            "        run: true\n"
+            "  dep:\n"
+            "    name: false\n"
+            "    needs: [py]\n"
+            "    steps:\n"
+            "      - run: pytest\n"
+        )
+        from cadence.detectors.cache import install_step
+        from cadence.detectors.context import step_runtime_name
+        from cadence.detectors.serialization import independence_verdict
+
+        wf = parse_workflow("ci.yml", yml)
+        assert wf.parse_error is None
+        assert wf.name == "2026"
+        assert wf.jobs["py"].name == "3.12"
+        assert wf.jobs["dep"].name == "false"
+        assert not wf.jobs["py"].has_dynamic_name
+        assert wf.job_for_runtime_name("3.12", "3.12") is wf.jobs["py"]
+        assert wf.job_for_runtime_name("false", "false") is wf.jobs["dep"]
+
+        s0 = wf.jobs["py"].steps[0]
+        assert s0.name == "1"
+        assert s0.run == "true"
+        assert step_runtime_name(s0) == "1"
+        assert install_step(wf.jobs["py"]) is None
+        assert independence_verdict(wf.jobs["dep"], wf.jobs["py"], "py").independent
+
+    def test_non_mapping_with_and_invalid_uses_do_not_crash_workflow_or_composite(self):
+        from cadence.actions import ActionManifest
+        from cadence.detectors.context import step_runtime_name
+
+        yml = (
+            "on: true\n"
+            "jobs:\n"
+            "  build:\n"
+            "    name: [a, b]\n"
+            "    uses: true\n"
+            "    services:\n"
+            "      5432:\n"
+            "        image: postgres\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with: bad\n"
+            "      - uses: [not, a, string]\n"
+            "        with: [1, 2]\n"
+            "      - run: {bad: 1}\n"
+            "        with:\n"
+            "          1: true\n"
+        )
+        wf = parse_workflow("ci.yml", yml)
+        assert wf.parse_error is None
+        assert wf.on is None
+        job = wf.jobs["build"]
+        assert job.name is None
+        assert job.uses is None
+        assert job.services == ["5432"]
+        assert job.steps[0].with_ == {}
+        assert job.steps[1].uses is None
+        assert job.steps[1].action is None
+        assert job.steps[1].with_ == {}
+        assert job.steps[2].run is None
+        assert job.steps[2].with_ == {"1": True}
+        assert step_runtime_name(job.steps[2]) is None
+
+        manifest = ActionManifest.from_text(
+            "runs:\n  using: composite\n  steps:\n    - uses: true\n      with: bad\n"
+        )
+        assert manifest.is_composite
+        assert len(manifest.steps) == 1
+        assert manifest.steps[0].uses is None
+        assert manifest.steps[0].with_ == {}
+
