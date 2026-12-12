@@ -31,6 +31,8 @@ class TestInstallOnly:
         "pip install \\\n  -r a.txt \\\n  -r b.txt",
         "uv sync --locked --no-dev",
         "corepack enable && pnpm install",
+        "# Install deps; cache handled by setup\nnpm ci",
+        "# Note with trailing backslash \\\nnpm ci",
     ])
     def test_an_install_with_bookkeeping_is_an_install(self, script):
         assert install_only(script)
@@ -44,6 +46,10 @@ class TestInstallOnly:
         "npm install -g npm@latest",                             # self-update only
         "python -m pip install --upgrade pip setuptools wheel",
         "cargo build --release",
+        "# Skip npm ci; deps are vendored\necho ok",
+        'echo "Running pip install next"',
+        'export INSTALL_CMD="pip install -r requirements.txt"',
+        'mkdir -p dist # needed before npm ci\necho "ready"',
     ])
     def test_anything_heavier_or_not_an_install_is_not(self, script):
         assert not install_only(script)
@@ -83,6 +89,16 @@ class TestInstallStepChoice:
                    "      - run: npm ci && npm test\n"
                    "      - run: npm ci\n")
         assert install_step(job).index == 2
+
+    def test_comment_or_echo_mentioning_install_is_skipped_for_real_install(self):
+        job = _job("      - name: Announce\n"
+                   "        run: |\n"
+                   "          # Dependencies are installed next via npm ci\n"
+                   "          echo \"preparing npm ci\"\n"
+                   "      - name: Install\n"
+                   "        run: npm ci\n")
+        chosen = install_step(job)
+        assert chosen is not None and chosen.index == 1 and chosen.name == "Install"
 
     def test_no_pure_install_means_no_candidate(self):
         assert install_step(_job("      - run: sudo apt-get install tcl\n        \n"
@@ -138,3 +154,57 @@ class TestNoFallbackToAnotherStep:
         assert [d for d in DependencyCacheDetector().run(
             self._ctx({("ci.yml", "build", "Run ./test.sh"): s}))
             if d.kind == "no_dependency_cache"] == []
+
+    def test_detector_prices_real_install_step_after_bookkeeping_mention(self):
+        wf = parse_workflow(
+            "ci.yml",
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v5\n"
+            "      - name: Announce\n"
+            "        run: |\n"
+            "          # Previously ran npm ci here\n"
+            "          echo \"checking environment\"\n"
+            "      - name: Install\n"
+            "        run: npm ci\n",
+        )
+        ctx = AuditContext(
+            repo_id=1, owner="a", name="b", is_private=False,
+            workflows=[wf], runs=[], step_series={},
+            step_series_resolved={
+                ("ci.yml", "build", "Announce"): StepSeries(
+                    "build", "Announce", [30.0] * 20, list(range(20))
+                ),
+                ("ci.yml", "build", "Install"): StepSeries(
+                    "build", "Install", [90.0] * 20, list(range(20))
+                ),
+            },
+            cost=CostContext(is_private=False, runs_per_month=200.0, rate_card=RATE_CARD),
+            window_days=90,
+        )
+        found = [d for d in DependencyCacheDetector().run(ctx) if d.kind == "no_dependency_cache"]
+        assert len(found) == 1
+        assert found[0].evidence[1].payload["step"] == "Install"
+
+    def test_detector_stays_silent_on_comment_only_install_mention(self):
+        wf = parse_workflow(
+            "ci.yml",
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v5\n"
+            "      - name: Note\n"
+            "        run: |\n"
+            "          # No npm ci needed; deps are vendored\n"
+            "          echo \"ready\"\n",
+        )
+        ctx = AuditContext(
+            repo_id=1, owner="a", name="b", is_private=False,
+            workflows=[wf], runs=[], step_series={},
+            step_series_resolved={
+                ("ci.yml", "build", "Note"): StepSeries(
+                    "build", "Note", [30.0] * 20, list(range(20))
+                ),
+            },
+            cost=CostContext(is_private=False, runs_per_month=200.0, rate_card=RATE_CARD),
+            window_days=90,
+        )
+        assert [d for d in DependencyCacheDetector().run(ctx)
+                if d.kind == "no_dependency_cache"] == []

@@ -487,7 +487,15 @@ def install_step(job: Job) -> Step | None:
 def install_only(script: str) -> bool:
     """True if the script installs dependencies and does nothing else of substance."""
     commands = _commands(script)
-    installs = [c for c in commands if _INSTALL_PATTERNS.search(c) and not _SELF_UPDATE.match(c)]
+    # Bookkeeping lines (comments, echo, export, version probes) may mention an install
+    # command in prose or strings without actually running one.
+    installs = [
+        c
+        for c in commands
+        if _INSTALL_PATTERNS.search(c)
+        and not _SELF_UPDATE.match(c)
+        and not _BOOKKEEPING.match(c)
+    ]
     if not installs:
         return False
     return all(
@@ -499,9 +507,36 @@ def _commands(script: str) -> list[str]:
     """Split a `run:` script into commands: line continuations joined, then split on
     newlines, `&&`, `||` and `;`. A shell parser would be exact; this is enough to tell
     `npm ci` from `npm ci && npm test`, and it errs toward "mixed", which declines."""
-    joined = re.sub(r"\\\s*\n", " ", script)
-    parts = re.split(r"\n|&&|\|\||;", joined)
-    return [p.strip() for p in parts if p.strip()]
+    lines: list[str] = []
+    buf: list[str] = []
+    for raw in script.splitlines():
+        # Shell comments end at newline: they neither continue onto the next line with `\`
+        # nor split on `;`/`&&`/`||`.
+        if not buf and raw.lstrip().startswith("#"):
+            lines.append(raw.strip())
+            continue
+        cont = re.search(r"(\\+)\s*$", raw)
+        if cont is not None and len(cont.group(1)) % 2 == 1:
+            buf.append(raw[: cont.end(1) - 1])
+        elif buf:
+            buf.append(raw)
+            lines.append(" ".join(buf))
+            buf.clear()
+        else:
+            lines.append(raw)
+    if buf:
+        lines.append(" ".join(buf))
+
+    out: list[str] = []
+    for line in lines:
+        if line.startswith("#"):
+            out.append(line)
+            continue
+        for part in re.split(r"&&|\|\||;", line):
+            stripped = part.strip()
+            if stripped:
+                out.append(stripped)
+    return out
 
 
 
