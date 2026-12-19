@@ -203,3 +203,25 @@ class TestRateCard:
             " WHERE version = 2026 AND runner_label = 'ubuntu-latest-8-core'"
         ).fetchone()
         assert row[0] is False
+
+    def test_default_settings_rate_card_prices_self_hosted_at_zero(self, conn, monkeypatch):
+        from cadence.config import Settings
+        from cadence.cost import CostContext, load_rate_card
+
+        monkeypatch.delenv("CADENCE_RATE_CARD_VERSION", raising=False)
+        version = Settings(_env_file=None).rate_card_version
+        assert version == 20260901
+
+        rc = load_rate_card(conn, version)
+        assert rc.version == 20260901
+        assert rc.usd_per_minute(["ubuntu-latest"], is_private=True) == 0.006
+        assert rc.usd_per_minute(["self-hosted"], is_private=True) == 0.0
+
+        ctx = CostContext(
+            is_private=True,
+            runs_per_month=100.0,
+            rate_card=rc,
+            dominant_labels=["self-hosted"],
+            self_hosted_usd_per_minute=0.04,
+        )
+        assert ctx.effective_rate() == 0.04

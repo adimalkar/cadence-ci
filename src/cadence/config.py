@@ -21,10 +21,12 @@ class Settings(BaseSettings):
 
     # Current rate card, versioned YYYYMMDD of its effective date. Bumped when GitHub
     # changes prices: hosted runners were cut up to 39% on 2026-01-01 (version 2026, named
-    # for the year before a mid-year change made that scheme untenable), and on 2026-03-01
-    # the $0.002/min platform charge reached self-hosted runners (version 20260301).
-    # Every finding records the version that produced its dollar figure.
-    rate_card_version: int = 20260301
+    # for the year before a mid-year change made that scheme untenable). Card 20260301
+    # erroneously priced self-hosted runners at $0.002/min based on a platform charge that
+    # was postponed indefinitely and never took effect; card 20260901 (migration 008)
+    # corrects the sentinel back to 0.0. Every finding records the version that produced
+    # its dollar figure.
+    rate_card_version: int = 20260901
 
 
 settings = Settings()

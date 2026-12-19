@@ -182,3 +182,30 @@ class TestOperatorSuppliedSelfHostedRate:
     def test_a_negative_rate_is_rejected(self):
         with pytest.raises(ValueError, match="cannot be negative"):
             self._ctx(["self-hosted"], rate=-1.0)
+
+    def test_superseded_20260301_shadows_operator_override_on_private_repo(self):
+        """Regression context: why Settings.rate_card_version must default to 20260901.
+
+        Because 20260301 returned 0.002 > 0 for unknown runners, effective_rate() stopped
+        before applying an operator-supplied self_hosted_usd_per_minute override.
+        """
+        old = RateCard(
+            version=20260301,
+            rates={"ubuntu-latest": 0.006, SELF_HOSTED: 0.002},
+            free_on_public={"ubuntu-latest": True, SELF_HOSTED: True},
+        )
+        ctx = CostContext(
+            is_private=True, runs_per_month=100.0, rate_card=old,
+            dominant_labels=["self-hosted"], self_hosted_usd_per_minute=0.04,
+        )
+        assert ctx.effective_rate() == 0.002
+        assert self._ctx(["self-hosted"], rate=0.04).effective_rate() == 0.04
+
+
+class TestDefaultRateCardVersion:
+    def test_settings_default_uses_corrected_20260901_card(self, monkeypatch):
+        """Migration 008 superseded 20260301 with 20260901; default settings must follow."""
+        from cadence.config import Settings
+
+        monkeypatch.delenv("CADENCE_RATE_CARD_VERSION", raising=False)
+        assert Settings(_env_file=None).rate_card_version == 20260901

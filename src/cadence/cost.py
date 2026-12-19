@@ -5,9 +5,10 @@ maintainer who knows their CI costs nothing is the fastest way to lose the pitch
 headline currency is chosen from the repo, not from what sounds impressive.
 
 Rates are versioned rows in `rate_card`, never constants: GitHub cut hosted prices up to
-39% on 2026-01-01, and on 2026-03-01 extended a $0.002/min platform charge to self-hosted
-runners as well. Every finding records the `rate_card_version` that produced its figure so
-historical claims stay auditable.
+39% on 2026-01-01 (version 2026), card 20260301 erroneously priced self-hosted runners at
+$0.002/min for a platform charge that was postponed indefinitely and never took effect,
+and card 20260901 (migration 008) restored the sentinel to 0.0. Every finding records the
+`rate_card_version` that produced its figure so historical claims stay auditable.
 """
 
 from __future__ import annotations
