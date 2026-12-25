@@ -780,6 +780,7 @@ def _render_audit(repo, ctx, summary, result, *, dry_run: bool) -> None:
     table.add_column("conf", justify="right")
 
     total_replay = 0.0
+    billable_replay = 0.0
     for d in drafts:
         s = d.savings
         if s is None:
@@ -792,15 +793,18 @@ def _render_audit(repo, ctx, summary, result, *, dry_run: bool) -> None:
             basis = "replay" if s.basis.is_replay else "projection"
             if s.basis.is_replay:
                 total_replay += s.seconds_per_run
+                billable_replay += s.seconds_per_run * d.parallel_jobs
         table.add_row(d.title, saving, basis, f"{d.confidence:.0%}")
     console.print(table)
 
     if total_replay > 0:
         # Only replay figures are summed. Adding a projection into this total is the one
         # arithmetic mistake that would undermine every number the product prints.
+        # Weight parallel_jobs by replay seconds so billed dollars match report.build_model.
+        parallel_jobs = billable_replay / total_replay
         console.print(
             f"[bold]Measured (replay) total:[/bold] {_fmt(total_replay)}/run · "
-            f"{render_saving(ctx.cost, total_replay)}"
+            f"{render_saving(ctx.cost, total_replay, parallel_jobs=parallel_jobs)}"
         )
         console.print("[dim]Projection-based findings are excluded from this total.[/dim]")
 

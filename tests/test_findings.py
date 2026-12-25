@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
 
 import psycopg
 import pytest
 from psycopg.rows import dict_row
+from rich.console import Console
 
 import cadence.audit as audit_mod
 import cadence.cli as cli_mod
@@ -15,6 +17,8 @@ from cadence.db.conn import apply_migrations
 from cadence.detectors.base import EvidenceDraft, FindingDraft
 from cadence.detectors.context import AuditContext
 from cadence.findings import persist_findings, resolve_missing
+from cadence.report import build_model
+from cadence.simulate import Savings, SavingsBasis
 from cadence.suppress import suppress_one
 
 TEST_DB = os.environ.get("CADENCE_TEST_DATABASE_URL", "postgresql://localhost/cadence_test")
@@ -215,6 +219,115 @@ class TestRenderAuditEmptyWithResolved:
         out = capsys.readouterr().out
         assert "No recoverable waste found." in out
         assert "resolved 2 finding(s)" not in out
+
+
+class TestRenderAuditReplayTotal:
+    def _audit_ctx(self, *, is_private: bool, runs_per_month: float = 1000.0) -> AuditContext:
+        return AuditContext(
+            repo_id=REPO_ID,
+            owner="acme",
+            name="findings",
+            is_private=is_private,
+            workflows=[],
+            runs=[],
+            step_series={},
+            cost=CostContext(
+                is_private=is_private,
+                dominant_labels=["ubuntu-latest"],
+                runs_per_month=runs_per_month,
+                rate_card=RATE_CARD,
+            ),
+            window_days=90,
+        )
+
+    def _render(self, monkeypatch, ctx: AuditContext, drafts: list[FindingDraft]) -> str:
+        buf = io.StringIO()
+        monkeypatch.setattr(cli_mod, "console", Console(file=buf, width=200, no_color=True))
+        result = {"drafts": drafts, "persisted": None, "resolved": 0, "failed": []}
+        cli_mod._render_audit("acme/findings", ctx, None, result, dry_run=True)
+        return buf.getvalue()
+
+    def test_scales_dollars_by_parallel_jobs_not_wall_hours(self, monkeypatch):
+        # 60s/run * 1000 runs/month = 16.7 wall-clock hrs/month.
+        # On 6 concurrent jobs at $0.006/min: 6 * 1000 * 0.006 = $36/month (not $6/month).
+        d = _draft("no_run_cancellation:ci.yml")
+        d.savings = Savings(
+            seconds_per_run=60.0,
+            basis=SavingsBasis.REPLAY,
+            low=60.0,
+            high=60.0,
+            n_runs=10,
+        )
+        d.parallel_jobs = 6.0
+        ctx = self._audit_ctx(is_private=True)
+        out = self._render(monkeypatch, ctx, [d])
+        model = build_model(ctx, None, [d])
+        assert f"Measured (replay) total: 1:00/run · {model.headline}" in out
+        assert "16.7 hrs/month · $36/month" in out
+
+    def test_weights_parallel_jobs_across_mixed_replay_and_excludes_projection(self, monkeypatch):
+        # Finding 1: 60s * 4 jobs = 240 job-s; Finding 2: 60s * 1 job = 60 job-s.
+        # Total wall-clock: 120s/run -> 33.3 hrs/month; billable: 300 job-s/run -> $30/month.
+        # Projection finding must be excluded from both totals.
+        d1 = _draft("no_run_cancellation:ci.yml")
+        d1.savings = Savings(
+            seconds_per_run=60.0,
+            basis=SavingsBasis.REPLAY,
+            low=60.0,
+            high=60.0,
+            n_runs=10,
+        )
+        d1.parallel_jobs = 4.0
+
+        d2 = _draft("false_needs_edge:ci.yml:b:a", kind="false_needs_edge")
+        d2.savings = Savings(
+            seconds_per_run=60.0,
+            basis=SavingsBasis.REPLAY,
+            low=60.0,
+            high=60.0,
+            n_runs=10,
+        )
+        d2.parallel_jobs = 1.0
+
+        proj = _draft("no_dependency_cache:ci.yml:build", kind="no_dependency_cache")
+        proj.savings = Savings(
+            seconds_per_run=300.0,
+            basis=SavingsBasis.PROJECTION_CORPUS,
+            low=250.0,
+            high=350.0,
+            n_runs=10,
+        )
+        proj.parallel_jobs = 10.0
+
+        ctx = self._audit_ctx(is_private=False)
+        out = self._render(monkeypatch, ctx, [d1, d2, proj])
+        model = build_model(ctx, None, [d1, d2, proj])
+        assert f"Measured (replay) total: 2:00/run · {model.headline}" in out
+        assert "33.3 hrs/month (would be $30/month on a private repo)" in out
+
+    def test_omits_replay_total_when_only_projections_or_zero_replay(self, monkeypatch):
+        proj = _draft("no_dependency_cache:ci.yml:build", kind="no_dependency_cache")
+        proj.savings = Savings(
+            seconds_per_run=120.0,
+            basis=SavingsBasis.PROJECTION_CORPUS,
+            low=100.0,
+            high=140.0,
+            n_runs=10,
+        )
+        proj.parallel_jobs = 5.0
+
+        zero_replay = _draft("no_run_cancellation:zero.yml")
+        zero_replay.savings = Savings(
+            seconds_per_run=0.0,
+            basis=SavingsBasis.REPLAY,
+            low=0.0,
+            high=0.0,
+            n_runs=10,
+        )
+        zero_replay.parallel_jobs = 4.0
+
+        out = self._render(monkeypatch, self._audit_ctx(is_private=True), [proj, zero_replay])
+        assert "Measured (replay) total:" not in out
 
 
 # --- postgres integration tests ----------------------------------------------------------
