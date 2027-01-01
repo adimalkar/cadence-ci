@@ -32,8 +32,9 @@ def _verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
         return False
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     # constant-time: a length- or timing-based leak here would let an attacker forge
-    # a valid signature one byte at a time.
-    return hmac.compare_digest(expected, signature)
+    # a valid signature one byte at a time. Compare bytes because compare_digest raises
+    # TypeError on non-ASCII str (HTTP headers are decoded as latin-1 by ASGI servers).
+    return hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8"))
 
 
 @app.post("/webhooks/github")
@@ -56,6 +57,8 @@ async def github_webhook(
         payload = json.loads(body)
     except ValueError:
         raise HTTPException(400, "invalid json") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "payload must be a json object")
 
     # psycopg's sync driver would block the event loop here, serializing every delivery
     # against the sub-500ms budget this module exists to protect. Hand it to a thread.
